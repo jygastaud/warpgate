@@ -6,7 +6,7 @@ use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use redis_protocol::codec::Resp3;
 use redis_protocol::resp3::types::{BytesFrame, RespVersion};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::Mutex;
 use tokio::time;
 use tokio_util::codec::Framed;
@@ -21,6 +21,7 @@ use warpgate_core::{
 };
 
 use crate::client::RedisClient;
+use crate::command_log::CommandLogger;
 use crate::error::RedisError;
 
 pub struct RedisSession<S: AsyncRead + AsyncWrite + Send + Unpin> {
@@ -250,7 +251,12 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> RedisSession<S> {
         admitted: AdmittedTarget<TargetRedisOptions>,
     ) -> Result<(), RedisError> {
         let options = admitted.specific_target().options().clone();
-        let mut client = match RedisClient::connect(&options, &*self.services.secret_backends).await
+        let client = match RedisClient::connect(
+            &options,
+            &*self.services.secret_backends,
+            self.hello_version.clone(),
+        )
+        .await
         {
             Err(error) => {
                 self.send_error("ERR Warpgate target connection failed")
@@ -271,8 +277,33 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> RedisSession<S> {
             }
         };
 
+        // Once authenticated, relay raw bytes instead of re-encoding frames.
+        // `redis_protocol`'s RESP3 decoder reads a RESP2 null (`$-1`, `*-1`)
+        // as the start of a RESP3 streamed aggregate (`$?`), so decoding the
+        // target's RESP2 replies made e.g. `GET <missing key>` hang forever
+        // and desynchronised every later reply. Relaying bytes keeps RESP2,
+        // RESP3, pub/sub and pipelining byte-for-byte as the target sent them.
+        let command_log_mode = self.services.config.lock().await.store.redis.command_log;
+        let (mut target_io, target_leftover) = client.into_raw();
+        let client_parts = self.framed.into_parts();
+        let mut client_io = client_parts.io;
+        // Read-only tap on the client->target bytes: logs each command, like
+        // PostgreSQL's `Query` lines, without altering what is forwarded
+        // (`redis.command_log`: full by default, or sampled / off).
+        let mut command_logger = CommandLogger::new(command_log_mode);
+        if !client_parts.read_buf.is_empty() {
+            // commands the client pipelined right behind AUTH/HELLO
+            target_io.write_all(&client_parts.read_buf).await?;
+            command_logger.feed(&client_parts.read_buf);
+        }
+        if !target_leftover.is_empty() {
+            client_io.write_all(&target_leftover).await?;
+        }
+
         let mut last_activity = std::time::Instant::now();
         let check_interval = Duration::from_secs(5);
+        let mut client_buf = vec![0u8; RELAY_BUFFER_SIZE];
+        let mut target_buf = vec![0u8; RELAY_BUFFER_SIZE];
 
         loop {
             let select_timeout = match idle_timeout {
@@ -284,12 +315,13 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> RedisSession<S> {
                             timeout_seconds = timeout.as_secs(),
                             "Session idle timeout exceeded, closing connection"
                         );
-                        self.send_error(&format!(
-                            "ERR Session idle for {} exceeded configured timeout of {}. Please reconnect.",
+                        let message = format!(
+                            "-ERR Session idle for {} exceeded configured timeout of {}. Please reconnect.\r\n",
                             humantime::format_duration(elapsed),
                             humantime::format_duration(timeout)
-                        ))
-                        .await?;
+                        );
+                        client_io.write_all(message.as_bytes()).await?;
+                        client_io.flush().await?;
                         break;
                     }
                     timeout.saturating_sub(elapsed).min(check_interval)
@@ -298,33 +330,38 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> RedisSession<S> {
             };
 
             tokio::select! {
-                c_to_s = time::timeout(select_timeout, self.framed.next()) => {
+                c_to_s = time::timeout(select_timeout, client_io.read(&mut client_buf)) => {
                     match c_to_s {
-                        Ok(Some(Ok(frame))) => {
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
                             last_activity = std::time::Instant::now();
-                            maybe_log_client_frame(&frame);
-                            client.send(frame).await?;
+                            let Some(chunk) = client_buf.get(..n) else { break };
+                            debug!(bytes = n, "C->S data");
+                            target_io.write_all(chunk).await?;
+                            target_io.flush().await?;
+                            command_logger.feed(chunk);
                         }
-                        Ok(Some(Err(error))) => {
-                            error!(%error, "Error receiving message");
+                        Ok(Err(error)) => {
+                            error!(%error, "Error receiving data from client");
                             break;
                         }
-                        Ok(None) => break,
                         Err(_) => {
                             // Timeout tick - loop back around to re-check idle timeout.
                         }
                     }
                 },
-                s_to_c = client.recv() => {
+                s_to_c = target_io.read(&mut target_buf) => {
                     match s_to_c {
-                        Ok(Some(frame)) => {
+                        Ok(0) => break,
+                        Ok(n) => {
                             last_activity = std::time::Instant::now();
-                            maybe_log_server_frame(&frame);
-                            self.framed.send(frame).await?;
+                            let Some(chunk) = target_buf.get(..n) else { break };
+                            debug!(bytes = n, "S->C data");
+                            client_io.write_all(chunk).await?;
+                            client_io.flush().await?;
                         }
-                        Ok(None) => break,
                         Err(error) => {
-                            error!(%error, "Error receiving message");
+                            error!(%error, "Error receiving data from target");
                             break;
                         }
                     }
@@ -332,9 +369,12 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> RedisSession<S> {
             };
         }
 
+        command_logger.finish();
         Ok(())
     }
 }
+
+const RELAY_BUFFER_SIZE: usize = 64 * 1024;
 
 const NOAUTH_HELLO_MESSAGE: &str = "NOAUTH HELLO must be called with the client already authenticated, otherwise the HELLO <proto> AUTH <user> <pass> option can be used to authenticate the client and select the RESP protocol version at the same time";
 
@@ -432,25 +472,6 @@ fn hello_reply_frame(version: RespVersion) -> BytesFrame {
             data: entries.into_iter().flat_map(|(k, v)| [k, v]).collect(),
             attributes: None,
         },
-    }
-}
-
-fn maybe_log_client_frame(frame: &BytesFrame) {
-    if let Some(args) = frame_as_command(frame)
-        && let Some(command) = args.first()
-    {
-        let name = String::from_utf8_lossy(command).to_ascii_uppercase();
-        debug!(%name, "C->S command");
-        return;
-    }
-    debug!(?frame, "C->S message");
-}
-
-fn maybe_log_server_frame(frame: &BytesFrame) {
-    if let BytesFrame::SimpleError { data, .. } = frame {
-        info!(error = %data, "Redis error");
-    } else {
-        debug!(?frame, "S->C message");
     }
 }
 

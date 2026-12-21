@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use redis_protocol::codec::Resp3;
-use redis_protocol::resp3::types::BytesFrame;
+use redis_protocol::resp3::types::{BytesFrame, RespVersion};
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 use tracing::info;
@@ -22,6 +22,7 @@ impl RedisClient {
     pub async fn connect(
         target: &TargetRedisOptions,
         secrets: &dyn SecretResolver,
+        resp_version: Option<RespVersion>,
     ) -> Result<Self, RedisError> {
         let tcp = TcpStream::connect((target.host.clone(), target.port)).await?;
         tcp.set_nodelay(true)?;
@@ -99,6 +100,31 @@ impl RedisClient {
             expect_ok(&mut framed, "AUTH").await?;
         }
 
+        // The client negotiated RESP3 with Warpgate (`HELLO 3 AUTH ...`), so
+        // the target has to speak RESP3 too, or the client would get RESP2
+        // replies on a connection it believes is RESP3.
+        if resp_version == Some(RespVersion::RESP3) {
+            framed
+                .send(BytesFrame::Array {
+                    data: vec![command_arg("HELLO"), command_arg("3")],
+                    attributes: None,
+                })
+                .await?;
+            match framed.next().await {
+                Some(Ok(BytesFrame::Map { .. })) => {}
+                Some(Ok(BytesFrame::SimpleError { data, .. })) => {
+                    return Err(RedisError::RemoteError(data.to_string()));
+                }
+                Some(Ok(other)) => {
+                    return Err(RedisError::ProtocolError(format!(
+                        "Unexpected reply to HELLO 3: {other:?}"
+                    )));
+                }
+                Some(Err(error)) => return Err(error.into()),
+                None => return Err(RedisError::Eof),
+            }
+        }
+
         if let Some(db) = target.database {
             framed
                 .send(BytesFrame::Array {
@@ -112,17 +138,16 @@ impl RedisClient {
         Ok(Self { framed })
     }
 
-    pub async fn send(&mut self, frame: BytesFrame) -> Result<(), RedisError> {
-        self.framed.send(frame).await?;
-        Ok(())
-    }
-
-    pub async fn recv(&mut self) -> Result<Option<BytesFrame>, RedisError> {
-        match self.framed.next().await {
-            Some(Ok(frame)) => Ok(Some(frame)),
-            Some(Err(error)) => Err(error.into()),
-            None => Ok(None),
-        }
+    /// Hands over the authenticated connection for byte-level relaying,
+    /// along with anything already read past the handshake replies.
+    pub fn into_raw(
+        self,
+    ) -> (
+        MaybeTlsStream<TcpStream, ClientTlsStream<TcpStream>>,
+        BytesMut,
+    ) {
+        let parts = self.framed.into_parts();
+        (parts.io, parts.read_buf)
     }
 }
 
